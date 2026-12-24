@@ -26,6 +26,8 @@ REQUEST_DEADLINE = 8.0
 MAX_ATTEMPTS = 8
 LIVE_FETCHES = 4
 MAX_HTML_BYTES = 2_000_000
+INTRO_CHARS = 1001
+INTRO_HTML_CHARS = 40_000
 CSV_PATH = Path(os.getenv("AOZORA_CSV_PATH", Path(__file__).with_name("list_person_all_extended.csv")))
 logger = logging.getLogger(__name__)
 
@@ -89,6 +91,20 @@ def load_catalog(path: Path) -> list[Candidate]:
 
 
 def extract_intro(html: str) -> str | None:
+    # Parsing a whole novel blocks the event loop for seconds, and only its
+    # opening is used. Parse everything only if the opening was not enough.
+    start = html.find('class="main_text"')
+    end = start + INTRO_HTML_CHARS
+    if start >= 0 and len(html) > end:
+        text = extract_text(html[:end])
+        # The margin keeps markup cut in half at the end out of the result.
+        if text and len(text) >= INTRO_CHARS + 200:
+            return text[:INTRO_CHARS]
+    text = extract_text(html)
+    return text[:INTRO_CHARS] if text else None
+
+
+def extract_text(html: str) -> str | None:
     soup = BeautifulSoup(html, "lxml")
     main = soup.find("div", class_="main_text")
     if main is None:
@@ -100,7 +116,7 @@ def extract_intro(html: str) -> str | None:
     # Preserve Japanese paragraph indentation, but remove markup-only blank lines.
     text = "\n".join(line.rstrip() for line in main.get_text().splitlines())
     text = re.sub(r"\n{3,}", "\n\n", text).strip(" \t\r\n")
-    return text[:1001] if text else None
+    return text or None
 
 
 class NovelService:

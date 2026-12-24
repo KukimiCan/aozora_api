@@ -111,6 +111,21 @@ def test_text_extraction_handles_missing_and_empty_body():
     assert len(main.extract_intro('<div class="main_text">' + '字' * 5000 + '</div>')) == 1001
 
 
+def test_long_work_parses_only_its_opening(monkeypatch):
+    parsed = []
+    original = main.extract_text
+    monkeypatch.setattr(main, 'extract_text', lambda html: parsed.append(len(html)) or original(html))
+    body = '<ruby><rb>字</rb><rt>じ</rt></ruby>あ<br />' * 2000
+    html = f'<div class="main_text">{body}</div>'
+    assert main.extract_intro(html) == original(html)[:1001]
+    assert max(parsed) < 50_000
+    parsed.clear()
+    # Mostly markup: the opening alone is too short, so the whole work is read.
+    sparse = '<div class="main_text">' + '<span></span>' * 5000 + '字' * 1500 + '</div>'
+    assert main.extract_intro(sparse) == '字' * 1001
+    assert parsed[-1] == len(sparse)
+
+
 @pytest.mark.parametrize('url', ['javascript:alert(1)', 'https://www.aozora.gr.jp.evil.test/', 'http://localhost:8000', 'https://a:b@www.aozora.gr.jp/', 'https://www.aozora.gr.jp:123/'])
 def test_url_allowlist(url):
     assert main.canonical_url(url) is None
