@@ -1,9 +1,9 @@
 import asyncio
+import csv
 from contextlib import asynccontextmanager
 import time
 
 import httpx
-import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
@@ -94,7 +94,8 @@ def test_catalog_filters_copyright_missing_values_and_duplicate_urls(tmp_path):
         ['外部', 'なし', '作者', '', 'https://example.com/'],
     ]
     path = tmp_path / 'catalog.csv'
-    pd.DataFrame(rows, columns=columns).to_csv(path, encoding='cp932', index=False)
+    with path.open('w', encoding='cp932', newline='') as file:
+        csv.writer(file).writerows([columns, *([cell or '' for cell in row] for row in rows)])
     works = main.load_catalog(path)
     assert len(works) == 1
     assert works[0].author == '作者'
@@ -155,6 +156,49 @@ def test_warm_cache_does_not_wait_for_background_lock():
                 assert len(result) == 1
             finally:
                 service.lock.release()
+    asyncio.run(run())
+
+
+def test_stalled_replenishment_does_not_block_or_fail_live_requests(monkeypatch):
+    """A serverless instance can be frozen mid-refill; visitors must not pay for it."""
+    monkeypatch.setattr(main, 'REQUEST_DEADLINE', .2)
+    async def run():
+        calls = 0
+        async def upstream(request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await asyncio.sleep(10)
+            return httpx.Response(200, content=HTML.encode('cp932'))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+            service = main.NovelService([candidate(i) for i in range(20)], http)
+            task = asyncio.create_task(service.replenish())
+            try:
+                await asyncio.sleep(.05)  # the background fetch is now stalled
+                start = time.monotonic()
+                assert len(await service.take(4)) == 4
+                assert time.monotonic() - start < .1
+                await asyncio.sleep(.2)  # it has now timed out
+                assert len(await service.take(4)) == 4
+            finally:
+                task.cancel()
+    asyncio.run(run())
+
+
+def test_batch_is_fetched_in_one_round():
+    async def run():
+        active = peak = 0
+        async def upstream(request):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(.02)
+            active -= 1
+            return httpx.Response(200, content=HTML.encode('cp932'))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+            service = main.NovelService([candidate(i) for i in range(20)], http)
+            assert len(await service.take(4)) == 4
+        assert peak == 4
     asyncio.run(run())
 
 
