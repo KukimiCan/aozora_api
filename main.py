@@ -11,15 +11,16 @@ import os
 from pathlib import Path
 import random
 import re
+from typing import Annotated
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 CACHE_SIZE = 20
 MAX_BATCH_SIZE = 5
 REQUEST_DEADLINE = 8.0
@@ -29,6 +30,8 @@ MAX_HTML_BYTES = 2_000_000
 INTRO_CHARS = 1001
 INTRO_HTML_CHARS = 40_000
 CSV_PATH = Path(os.getenv("AOZORA_CSV_PATH", Path(__file__).with_name("list_person_all_extended.csv")))
+BLOCK_TAGS = {"div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr"}
+Ruby = tuple[int, int, str]  # start and length in characters of the text, reading
 logger = logging.getLogger(__name__)
 
 
@@ -37,6 +40,7 @@ class SearchResult(BaseModel):
     author: str
     content: str
     url: str
+    ruby: list[Ruby] | None = None
 
 
 class HealthResponse(BaseModel):
@@ -90,45 +94,123 @@ def load_catalog(path: Path) -> list[Candidate]:
     return list(works.values())
 
 
-def extract_intro(html: str) -> str | None:
+@dataclass(frozen=True)
+class Intro:
+    content: str  # without readings, in the shape every client has always received
+    text: str     # line breaks as in the book; the positions in `ruby` refer to it
+    ruby: list[Ruby]
+
+
+@dataclass(frozen=True)
+class Novel(Candidate):
+    intro: Intro
+
+
+def cut_ruby(ruby: list[Ruby], length: int) -> list[Ruby]:
+    return [item for item in ruby if item[0] + item[1] <= length]
+
+
+def extract_intro(html: str) -> Intro | None:
     # Parsing a whole novel blocks the event loop for seconds, and only its
     # opening is used. Parse everything only if the opening was not enough.
     start = html.find('class="main_text"')
     end = start + INTRO_HTML_CHARS
+    intro = None
     if start >= 0 and len(html) > end:
-        text = extract_text(html[:end])
+        intro = extract_text(html[:end])
         # The margin keeps markup cut in half at the end out of the result.
-        if text and len(text) >= INTRO_CHARS + 200:
-            return text[:INTRO_CHARS]
-    text = extract_text(html)
-    return text[:INTRO_CHARS] if text else None
+        if intro and min(len(intro.content), len(intro.text)) < INTRO_CHARS + 200:
+            intro = None
+    intro = intro or extract_text(html)
+    return intro and Intro(intro.content[:INTRO_CHARS], intro.text[:INTRO_CHARS], cut_ruby(intro.ruby, INTRO_CHARS))
 
 
-def extract_text(html: str) -> str | None:
+def extract_text(html: str) -> Intro | None:
     soup = BeautifulSoup(html, "lxml")
     main = soup.find("div", class_="main_text")
     if main is None:
         return None
+    text, ruby = read_lines(main)
     for tag in main.find_all(["rt", "rp", "script", "style"]):
         tag.decompose()
     for tag in main.find_all("br"):
         tag.replace_with("\n")
     # Preserve Japanese paragraph indentation, but remove markup-only blank lines.
-    text = "\n".join(line.rstrip() for line in main.get_text().splitlines())
-    text = re.sub(r"\n{3,}", "\n\n", text).strip(" \t\r\n")
-    return text or None
+    content = "\n".join(line.rstrip() for line in main.get_text().splitlines())
+    content = re.sub(r"\n{3,}", "\n\n", content).strip(" \t\r\n")
+    return Intro(content, text, ruby) if content and text else None
+
+
+def gaiji(alt: str) -> str:
+    """A character outside Shift_JIS is an image; its alt text holds the JIS X 0213 or Unicode number."""
+    try:
+        if match := re.search(r"U\+([0-9A-Fa-f]{4,6})", alt):
+            return chr(int(match[1], 16))
+        if match := re.search(r"(?<![\d-])([12])-(\d{1,2})-(\d{1,2})(?![\d-])", alt):
+            plane, row, cell = map(int, match.groups())
+            return (b"\x8f" * (plane - 1) + bytes([0xA0 + row, 0xA0 + cell])).decode("euc_jis_2004")
+    except ValueError:
+        pass
+    return "〓"  # the printer's mark for a missing character
+
+
+def read_lines(main: Tag) -> tuple[str, list[Ruby]]:
+    """Text as a browser breaks it: only <br> and blocks start a line, and one blank line at most is kept."""
+    out: list[str] = []
+    ruby: list[Ruby] = []
+
+    def new_line():
+        while out and out[-1] != "\n" and out[-1].isspace():
+            out.pop()
+        if out and out[-2:] != ["\n", "\n"]:
+            out.append("\n")
+
+    def walk(node: Tag):
+        for child in node.children:
+            if type(child) is NavigableString:
+                line = re.sub(r"[\r\n]+", "", child)
+                out.extend(line if out else line.lstrip(" \t"))
+            elif not isinstance(child, Tag) or child.name in {"rt", "rp", "script", "style"}:
+                continue
+            elif "notes" in child.get("class", []):
+                # Editors' notes are not part of the book, but "※" before one stands for a character.
+                if out and out[-1] == "※":
+                    out[-1:] = gaiji(child.get_text())
+            elif child.name == "br":
+                new_line()
+            elif child.name == "img":
+                if "gaiji" in child.get("class", []):
+                    out.extend(gaiji(child.get("alt", "")))
+            elif child.name == "ruby":
+                start = len(out)
+                walk(child)
+                reading = "".join(rt.get_text() for rt in child.find_all("rt")).strip()
+                base = out[start:]
+                if reading and base and "\n" not in base:
+                    ruby.append((start, len(base), reading))
+            elif child.name in BLOCK_TAGS:
+                if out and out[-1] != "\n":
+                    new_line()
+                walk(child)
+                if out and out[-1] != "\n":
+                    new_line()
+            else:
+                walk(child)
+
+    walk(main)
+    return "".join(out).rstrip(), ruby
 
 
 class NovelService:
     def __init__(self, candidates: list[Candidate], client: httpx.AsyncClient):
         self.candidates = candidates
         self.client = client
-        self.cache: deque[SearchResult] = deque(maxlen=CACHE_SIZE)
+        self.cache: deque[Novel] = deque(maxlen=CACHE_SIZE)
         self.lock = asyncio.Lock()
         self.slots = asyncio.Semaphore(LIVE_FETCHES + 1)  # one more for the background refill
         self.failure_until = 0.0
 
-    async def fetch_candidate(self, candidate: Candidate) -> SearchResult | None:
+    async def fetch_candidate(self, candidate: Candidate) -> Novel | None:
         try:
             async with self.slots:
                 url = candidate.url
@@ -148,18 +230,18 @@ class NovelService:
                             if len(chunks) > MAX_HTML_BYTES:
                                 return None
                         # Aozora XHTML is Shift_JIS; cp932 includes its Windows extensions.
-                        text = extract_intro(chunks.decode("cp932", errors="replace"))
-                        if text:
-                            return SearchResult(name=candidate.name, author=candidate.author, content=text, url=candidate.url)
+                        intro = extract_intro(chunks.decode("cp932", errors="replace"))
+                        if intro:
+                            return Novel(candidate.name, candidate.author, candidate.url, intro)
                         return None
         except (httpx.HTTPError, ValueError) as error:
             logger.warning("Aozora fetch failed: %s", type(error).__name__)
         return None
 
-    async def take(self, count: int) -> list[SearchResult]:
+    async def take(self, count: int) -> list[Novel]:
         if not self.candidates:
             return []
-        result: list[SearchResult] = []
+        result: list[Novel] = []
         seen: set[str] = set()
         # Popping cached records has no await and is atomic on this event loop.
         # A slow background fetch must not delay already cached works.
@@ -257,25 +339,31 @@ def readiness(request: Request):
     return {"ready": True}
 
 
-def excerpt(novel: SearchResult, num_chars: int) -> SearchResult:
-    text = novel.content[:num_chars] + ("…" if len(novel.content) > num_chars else "")
-    return SearchResult(name=novel.name, author=novel.author, content=text, url=novel.url)
+def excerpt(novel: Novel, num_chars: int, ruby: bool) -> SearchResult:
+    source = novel.intro.text if ruby else novel.intro.content
+    text = source[:num_chars] + ("…" if len(source) > num_chars else "")
+    return SearchResult(name=novel.name, author=novel.author, content=text, url=novel.url,
+                        ruby=cut_ruby(novel.intro.ruby, num_chars) if ruby else None)
 
 
-async def get_novels(request: Request, count: int, num_chars: int) -> list[SearchResult]:
+async def get_novels(request: Request, count: int, num_chars: int, ruby: bool) -> list[SearchResult]:
     novels = await service_for(request).take(count)
     if not novels:
         raise HTTPException(503, "作品を取得できませんでした。少し待ってから再試行してください。", headers={"Retry-After": "5"})
-    return [excerpt(novel, num_chars) for novel in novels]
+    return [excerpt(novel, num_chars, ruby) for novel in novels]
 
 
-@app.get("/search", response_model=SearchResult, summary="ランダムな作品の冒頭を取得")
-async def get_cached_novel_intro(request: Request, num_chars: int = Query(200, gt=0, le=1000)):
-    return (await get_novels(request, 1, num_chars))[0]
+WithRuby = Annotated[bool, Query(description="ふりがなの位置と、原文どおりの改行を返す")]
 
 
-@app.get("/search/batch", response_model=list[SearchResult], summary="重複のない冒頭を最大5件取得")
+@app.get("/search", response_model=SearchResult, response_model_exclude_none=True, summary="ランダムな作品の冒頭を取得")
+async def get_cached_novel_intro(request: Request, num_chars: int = Query(200, gt=0, le=1000), ruby: WithRuby = False):
+    return (await get_novels(request, 1, num_chars, ruby))[0]
+
+
+@app.get("/search/batch", response_model=list[SearchResult], response_model_exclude_none=True,
+         summary="重複のない冒頭を最大5件取得")
 async def get_cached_novel_batch(request: Request, count: int = Query(3, ge=1, le=MAX_BATCH_SIZE),
-                                 num_chars: int = Query(200, gt=0, le=1000)):
+                                 num_chars: int = Query(200, gt=0, le=1000), ruby: WithRuby = False):
     # A partial batch is useful immediately; never discard it just because a later fetch failed.
-    return await get_novels(request, count, num_chars)
+    return await get_novels(request, count, num_chars, ruby)
