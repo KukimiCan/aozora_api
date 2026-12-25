@@ -19,7 +19,7 @@ def candidate(index=1):
 
 def novel(index=1):
     work = candidate(index)
-    return main.SearchResult(name=work.name, author=work.author, content="あいうえお", url=work.url)
+    return main.Novel(work.name, work.author, work.url, main.Intro("あいうえお", "あいうえお", []))
 
 
 @pytest.fixture
@@ -108,7 +108,36 @@ def test_catalog_filters_copyright_missing_values_and_duplicate_urls(tmp_path):
 def test_text_extraction_handles_missing_and_empty_body():
     assert main.extract_intro('<div>not a novel</div>') is None
     assert main.extract_intro('<div class="main_text"><br /></div>') is None
-    assert len(main.extract_intro('<div class="main_text">' + '字' * 5000 + '</div>')) == 1001
+    assert len(main.extract_intro('<div class="main_text">' + '字' * 5000 + '</div>').content) == 1001
+
+
+def test_ruby_is_optional_and_positions_match_the_text(client):
+    data = client.get('/search?num_chars=1000&ruby=true').json()
+    assert data['content'] == '吾輩は猫である。\n\u3000名前はまだ無い。'
+    assert data['ruby'] == [[3, 1, 'ねこ']]
+    assert client.get('/search?num_chars=3&ruby=true').json()['ruby'] == []
+    assert client.get('/search/batch?ruby=true').json()[0]['ruby'] == [[3, 1, 'ねこ']]
+    assert 'ruby' not in client.get('/search/batch').json()[0]
+
+
+def test_line_breaks_follow_the_book():
+    html = ('<div class="main_text"><br />\r\n\u3000一段目。<br />\r\n\u3000二段目。<br />\r\n<br />\r\n<br />\r\n'
+            '<div class="jisage_3"><h4><a>見出し</a></h4></div>\r\n\u3000三段目。<br />\r\n</div>')
+    intro = main.extract_text(html)
+    assert intro.text == '\u3000一段目。\n\u3000二段目。\n\n見出し\n\u3000三段目。'
+    assert '一段目。\n\n\u3000二段目' in intro.content  # clients without ruby keep what they had
+
+
+def test_characters_drawn_as_images_are_restored():
+    def image(alt):
+        return f'<img src="x.png" alt="{alt}" class="gaiji" />'
+    html = ('<div class="main_text">' + image('※(「廴＋囘」、第4水準2-12-11)') + image('※(二の字点、1-2-22)')
+            + '<ruby><rb>' + image('※(「目＋爭」、U+775C、90-3)') + '</rb><rp>（</rp><rt>みは</rt><rp>）</rp></ruby>'
+            + image('※(「何か」、123-4)') + '<img src="fig.png" alt="挿絵" />字'
+            '<span class="notes">［＃改ページ］</span>※<span class="notes">［＃「敖／心」、170-6］</span></div>')
+    intro = main.extract_text(html)
+    assert intro.text == '𢌞〻睜〓字〓'
+    assert intro.ruby == [(2, 1, 'みは')]
 
 
 def test_long_work_parses_only_its_opening(monkeypatch):
@@ -117,12 +146,14 @@ def test_long_work_parses_only_its_opening(monkeypatch):
     monkeypatch.setattr(main, 'extract_text', lambda html: parsed.append(len(html)) or original(html))
     body = '<ruby><rb>字</rb><rt>じ</rt></ruby>あ<br />' * 2000
     html = f'<div class="main_text">{body}</div>'
-    assert main.extract_intro(html) == original(html)[:1001]
+    intro, whole = main.extract_intro(html), original(html)
+    assert (intro.content, intro.text) == (whole.content[:1001], whole.text[:1001])
+    assert intro.ruby == [item for item in whole.ruby if item[0] < 1001]
     assert max(parsed) < 50_000
     parsed.clear()
     # Mostly markup: the opening alone is too short, so the whole work is read.
     sparse = '<div class="main_text">' + '<span></span>' * 5000 + '字' * 1500 + '</div>'
-    assert main.extract_intro(sparse) == '字' * 1001
+    assert main.extract_intro(sparse).content == '字' * 1001
     assert parsed[-1] == len(sparse)
 
 
